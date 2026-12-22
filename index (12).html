@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spectra</title>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@100;200&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--c1:#3DFFA8;--c2:#38B6FF;--c3:#9B5CFF}
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;display:flex;flex-direction:column;align-items:center;gap:24px;padding:28px 16px;color:#F4F7FF;font:400 13px Inter,system-ui,sans-serif;
+background:radial-gradient(circle at 15% 15%,color-mix(in srgb,var(--c1) 15%,transparent),transparent 45%),radial-gradient(circle at 55% 0,color-mix(in srgb,var(--c2) 15%,transparent),transparent 50%),radial-gradient(circle at 90% 25%,color-mix(in srgb,var(--c3) 19%,transparent),transparent 45%),#05060A}
+h1{font:200 22px Outfit,sans-serif;letter-spacing:.55em;padding-left:.55em}
+main{text-align:center;margin-top:auto}
+canvas{position:fixed;inset:0;width:100%;height:100%;z-index:-1}
+h2{font:100 clamp(34px,8vw,60px) Outfit,sans-serif;letter-spacing:.18em}
+p{color:#8A91A8;margin-top:8px}
+.dock{display:flex;flex-direction:column;align-items:center;gap:18px;padding:22px;background:#ffffff0f;border:1px solid #ffffff24;border-radius:28px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 20px 60px #0008}
+.tracks{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+button{font:500 13px Inter,system-ui,sans-serif;color:#F4F7FF;background:none;border:1px solid #ffffff24;border-radius:20px;padding:10px 16px;cursor:pointer;transition:background .2s,translate .2s,box-shadow .2s}
+button:hover{background:#ffffff1f;translate:0 -2px}
+button:focus-visible{outline:2px solid #38B6FF;outline-offset:3px}
+button[aria-pressed=true]{background:color-mix(in srgb,var(--c2) 22%,transparent);border-color:var(--c2)}
+#play{width:84px;height:84px;border:0;border-radius:50%;font-size:28px;color:#05060A;background:linear-gradient(135deg,var(--c1),var(--c2),var(--c3));box-shadow:0 0 30px color-mix(in srgb,var(--c3) 50%,transparent)}
+#play:hover{box-shadow:0 0 48px var(--c2)}
+.dock{transition:opacity .5s,translate .5s}
+.idle{cursor:none}
+.idle .dock{opacity:0;translate:0 16px;pointer-events:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="screen" aria-hidden="true"></canvas>
+<h1>SPECTRA</h1>
+<main>
+  <h2 id="name">Night Drift</h2>
+  <p id="status">Press play to start</p>
+  <p id="bpm">Detected BPM: --</p>
+</main>
+<nav class="dock">
+  <button id="play" aria-label="Play">▶&#xFE0E;</button>
+  <div class="tracks" id="picker"></div>
+  <div class="tracks" id="modes">
+    <button data-mode="bars" aria-pressed="true">Bars</button>
+    <button data-mode="ring" aria-pressed="false">Ring</button>
+    <button data-mode="particles" aria-pressed="false">Particles</button>
+  </div>
+  <div class="tracks" id="themes"></div>
+  <div class="tracks">
+    <button id="mic" aria-pressed="false">Mic</button>
+    <button id="full">Full screen</button>
+  </div>
+</nav>
+<script>
+const $ = id => document.getElementById(id);
+
+// 1. The three tracks. Numbers are MIDI notes (60 = middle C).
+const tracks = [
+  {name:'Night Drift',  bpm:90,  roots:[45,41,48,43], chord:[0,7,15], wave:'triangle'},
+  {name:'Aurora Rise',  bpm:112, roots:[48,55,45,53], chord:[0,4,7],  wave:'square'},
+  {name:'Violet Pulse', bpm:128, roots:[40,40,43,38], chord:[0,3,7],  wave:'sawtooth'}
+];
+
+let micSource = null, asking = false, ctx, beatInput, beatData, analyser, spectrum, output, noise, playing = false, current = 0, step = 0, nextTime = 0;
+
+// 2. Instruments
+const hz = note => 440 * 2 ** ((note - 69) / 12);
+
+function envelope(source, time, length, volume, attack = .01) {
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(.0001, time);
+  gain.gain.exponentialRampToValueAtTime(volume, time + attack);
+  gain.gain.exponentialRampToValueAtTime(.0001, time + length);
+  source.connect(gain).connect(output);
+  source.start(time);
+  source.stop(time + length);
+}
+function tone(note, time, length, type, volume, attack) {
+  const osc = ctx.createOscillator();
+  osc.type = type;
+  osc.frequency.value = hz(note);
+  envelope(osc, time, length, volume, attack);
+}
+function kick(time) {
+  const osc = ctx.createOscillator();
+  osc.frequency.setValueAtTime(150, time);
+  osc.frequency.exponentialRampToValueAtTime(45, time + .15);
+  envelope(osc, time, .3, .7);
+}
+function hiss(time, cutoff, length, volume) { // snare and hi-hat
+  const src = ctx.createBufferSource(), filter = ctx.createBiquadFilter();
+  src.buffer = noise;
+  filter.type = 'highpass';
+  filter.frequency.value = cutoff;
+  src.connect(filter);
+  // start the noise, then shape it after the filter
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(volume, time);
+  gain.gain.exponentialRampToValueAtTime(.001, time + length);
+  filter.connect(gain).connect(output);
+  src.start(time);
+  src.stop(time + length);
+}
+
+// 3. One step is a 16th note. 16 steps make a bar.
+function playStep(time) {
+  const t = tracks[current], s = step % 16, beat = 60 / t.bpm;
+  const root = t.roots[Math.floor(step / 16) % 4];
+
+  if (s % 8 === 0 || (current === 2 && s % 4 === 0)) kick(time);
+  if (s % 8 === 4) hiss(time, 1500, .18, .25);
+  if (s % 2 === 0) hiss(time, 7000, .05, .1);
+  if (s % 4 === 0 || s === 14) tone(root - 12, time, beat * .8, 'sine', .3);
+  if (s === 0) t.chord.forEach(n => tone(root + 12 + n, time, beat * 4, 'sine', .07, .3));
+  if (s % 4 === 2 || s === 11) tone(root + 24 + t.chord[step % 3], time, beat * .5, t.wave, .05);
+}
+
+// 4. Look-ahead scheduler: every 25 ms, book the notes due in the next 0.15 s
+function scheduler() {
+  if (!playing) return;
+  while (nextTime < ctx.currentTime + .15) {
+    playStep(nextTime);
+    nextTime += 60 / tracks[current].bpm / 4;
+    step++;
+  }
+}
+
+// 5. Controls
+function newOutput() { // fade out old notes so tracks never overlap
+  if (output) output.gain.setTargetAtTime(0, ctx.currentTime, .03);
+  output = ctx.createGain();
+  output.connect(analyser);
+  output.connect(ctx.destination); // music only; the mic is never connected here
+  output.connect(beatInput);
+}
+function setup() {
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  noise = ctx.createBuffer(1, ctx.sampleRate / 4, ctx.sampleRate);
+  const data = noise.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 4096;
+  analyser.smoothingTimeConstant = .75;
+  spectrum = new Uint8Array(analyser.frequencyBinCount);
+  // a second, bass-only path used just for beat detection
+  beatInput = ctx.createBiquadFilter();
+  beatInput.type = 'lowpass';
+  beatInput.frequency.value = 150;
+  const beatAnalyser = ctx.createAnalyser();
+  beatAnalyser.fftSize = 2048;
+  beatInput.connect(beatAnalyser);
+  beatData = { node: beatAnalyser, samples: new Float32Array(2048) };
+  newOutput();
+  nextTime = ctx.currentTime + .05;
+  setInterval(scheduler, 25);
+}
+function update() {
+  const t = tracks[current];
+  $('mic').setAttribute('aria-pressed', !!micSource);
+  $('name').textContent = t.name;
+  $('status').textContent = playing ? `Playing at ${t.bpm} BPM` : 'Press play to start';
+  $('play').textContent = playing ? '⏸\uFE0E' : '▶\uFE0E';
+  $('play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  [...$('picker').children].forEach((b, i) => b.setAttribute('aria-pressed', i === current));
+  if (micSource) {
+    $('name').textContent = 'Microphone';
+    $('status').textContent = 'Listening. Nothing is played back.';
+  }
+}
+
+$('play').onclick = () => {
+  if (!ctx) setup();
+  stopMic();
+  playing = !playing;
+  playing ? ctx.resume() : ctx.suspend();
+  update();
+};
+
+tracks.forEach((t, i) => {
+  const button = document.createElement('button');
+  button.textContent = `${t.name}, ${t.bpm} BPM`;
+  button.onclick = () => {
+    if (micSource) { stopMic(); if (!playing) ctx.suspend(); }
+    else if (i === current) return;
+    current = i;
+    step = 0;
+    if (ctx) {
+      newOutput();
+      nextTime = ctx.currentTime + .05;
+    }
+    update();
+  };
+  $('picker').appendChild(button);
+});
+update();
+
+// 6. Visualizer
+const canvas = $('screen'), g = canvas.getContext('2d');
+const BANDS = 64, LOW = 40, HIGH = 12000; // Hz
+const levels = new Array(BANDS).fill(0);
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let mode = 'bars', W, H;
+
+function resize() {
+  const d = devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * d; canvas.height = H * d;
+  g.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+// 7. Beat detector: bass energy jumps above its recent average
+let history = [], gaps = [], lastBeat = 0, lastEnergy = 0, flash = 0, particles = [], heard = '';
+
+function detectBeat() {
+  const key = micSource ? 'mic' : playing ? current : 'paused';
+  if (key !== heard) { // new track or pause: start counting again
+    heard = key;
+    history = []; gaps = []; lastBeat = 0;
+    $('bpm').textContent = 'Detected BPM: --';
+  }
+  if (!playing && !micSource) return false;
+  beatData.node.getFloatTimeDomainData(beatData.samples);
+  let energy = 0;
+  for (const v of beatData.samples) energy += v * v;
+  energy /= beatData.samples.length;
+
+  const average = history.reduce((a, b) => a + b, 0) / (history.length || 1);
+  history.push(energy);
+  if (history.length > 60) history.shift(); // about 1 second
+
+  const now = ctx.currentTime;
+  const beat = history.length > 10 && energy > (micSource ? .0005 : .004) && energy > average * 1.3 &&
+               energy > lastEnergy && now - lastBeat > .3;
+  lastEnergy = energy;
+  if (!beat) return false;
+
+  if (lastBeat && now - lastBeat < 1.2) gaps.push(now - lastBeat);
+  if (gaps.length > 16) gaps.shift();
+  lastBeat = now;
+  if (gaps.length >= 4) {
+    // middle value ignores the odd extra or missed beat
+    const middle = [...gaps].sort((a, b) => a - b)[gaps.length >> 1];
+    const good = gaps.filter(t => Math.abs(t - middle) < middle * .12);
+    const mean = good.reduce((a, b) => a + b, 0) / good.length;
+    $('bpm').textContent = `Detected BPM: ${Math.round(60 / mean)}`;
+  }
+  return true;
+}
+
+function burst(x, y) {
+  const speed = Math.max(W, H) / 130;
+  for (let i = 0; i < 70; i++) {
+    const a = Math.random() * Math.PI * 2, v = speed * (.3 + Math.random());
+    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1, color: i % 3 });
+  }
+  particles = particles.slice(-600);
+}
+
+function drawParticles() {
+  theme.forEach((color, c) => {
+    g.strokeStyle = color;
+    particles.filter(p => p.color === c).forEach(p => {
+      g.globalAlpha = p.life;
+      g.lineWidth = 1 + p.life * 3;
+      g.beginPath();
+      line(p.x - p.vx * 2, p.y - p.vy * 2, p.x, p.y);
+      g.stroke();
+    });
+  });
+  g.globalAlpha = 1;
+}
+
+// Logarithmic scale: each band covers the same musical distance, not the same number of Hz
+function readLevels() {
+  const live = playing || micSource;
+  if (live) analyser.getByteFrequencyData(spectrum);
+  for (let i = 0; i < BANDS; i++) {
+    let target = 0;
+    if (live) {
+      const binHz = ctx.sampleRate / analyser.fftSize;
+      const from = Math.floor(LOW * (HIGH / LOW) ** (i / BANDS) / binHz);
+      const to = Math.max(from + 1, Math.floor(LOW * (HIGH / LOW) ** ((i + 1) / BANDS) / binHz));
+      for (let b = from; b < to; b++) target = Math.max(target, spectrum[b] / 255);
+    }
+    levels[i] += (target - levels[i]) * .35;
+  }
+}
+
+function line(x1, y1, x2, y2) { g.moveTo(x1, y1); g.lineTo(x2, y2); }
+
+function draw() {
+  readLevels();
+  g.clearRect(0, 0, W, H);
+  // draw in the free space between the logo and the track name
+  const top = document.querySelector('h1').getBoundingClientRect().bottom;
+  const bottom = document.querySelector('main').getBoundingClientRect().top;
+  const cy = (top + bottom) / 2, room = Math.max(40, (bottom - top) / 2 - 8);
+
+  const beat = detectBeat();
+  if (beat) {
+    if (!calm) flash = 1;
+    if (mode === 'particles') burst(W / 2, cy);
+  }
+  flash *= .88;
+  g.fillStyle = theme[2];
+  g.globalAlpha = flash * .14;
+  g.fillRect(0, 0, W, H);
+  g.globalAlpha = 1;
+  particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.life -= .014; });
+  particles = particles.filter(p => p.life > 0);
+
+  const colors = g.createLinearGradient(W * .15, 0, W * .85, 0);
+  theme.forEach((color, i) => colors.addColorStop(i / 2, color));
+  g.save();
+  g.strokeStyle = colors;
+  g.lineCap = 'round';          // rounded tops
+  g.shadowColor = theme[1];    // soft glow
+  g.shadowBlur = 16;
+  g.beginPath();
+
+  if (mode === 'bars') {
+    // bass in the middle, mirrored left and right, up and down
+    const gap = Math.min(W * .92, 1100) / (BANDS * 2);
+    g.lineWidth = gap * .55;
+    levels.forEach((v, i) => {
+      const h = 2 + v * v * (room - gap);
+      [-1, 1].forEach(side => {
+        const x = W / 2 + side * (i + .5) * gap;
+        line(x, cy - h, x, cy + h);
+      });
+    });
+  } else if (mode === 'ring') {
+    g.translate((Math.random() - .5) * flash * 12, (Math.random() - .5) * flash * 12); // shake
+    const bass = (levels[0] + levels[4] + levels[8] + levels[12]) / 4;
+    const size = Math.min(room, W / 2 - 12);
+    const r = size * .52 * (1 + (calm ? 0 : bass ** 3 * .3));
+    g.lineWidth = Math.max(2, r * .025);
+    for (let i = 0; i < BANDS * 2; i++) {
+      const v = levels[i < BANDS ? i : BANDS * 2 - 1 - i];
+      const a = Math.PI / 2 + (i + .5) / (BANDS * 2) * Math.PI * 2;
+      const end = r + 2 + v * v * size * .3;
+      line(W / 2 + Math.cos(a) * r, cy + Math.sin(a) * r,
+           W / 2 + Math.cos(a) * end, cy + Math.sin(a) * end);
+    }
+  }
+  g.stroke();
+  if (mode === 'particles') drawParticles();
+  g.restore();
+  requestAnimationFrame(draw);
+}
+
+$('modes').onclick = e => {
+  if (!e.target.dataset.mode) return;
+  mode = e.target.dataset.mode;
+  particles = [];
+  [...$('modes').children].forEach(b => b.setAttribute('aria-pressed', b === e.target));
+};
+// 8. Colour themes
+const themes = {
+  Aurora: ['#3DFFA8', '#38B6FF', '#9B5CFF'],
+  Sunset: ['#FFC65C', '#FF6B6B', '#C850C0'],
+  Ocean:  ['#7CF5FF', '#2E9BFF', '#4C5BFF'],
+  Rose:   ['#FFD1DC', '#FF5FA2', '#A35CFF']
+};
+let theme = themes.Aurora;
+Object.keys(themes).forEach(name => {
+  const button = document.createElement('button');
+  button.textContent = name;
+  button.setAttribute('aria-pressed', name === 'Aurora');
+  button.onclick = () => {
+    theme = themes[name];
+    theme.forEach((color, i) => document.documentElement.style.setProperty(`--c${i + 1}`, color));
+    [...$('themes').children].forEach(b => b.setAttribute('aria-pressed', b === button));
+  };
+  $('themes').appendChild(button);
+});
+
+// 9. Microphone: connected to the analysers only, never to the speakers
+function stopMic() {
+  if (!micSource) return;
+  micSource.mediaStream.getTracks().forEach(t => t.stop());
+  micSource.disconnect();
+  micSource = null;
+  nextTime = ctx.currentTime + .05;
+}
+$('mic').onclick = async () => {
+  if (asking) return;
+  if (micSource) {
+    stopMic();
+    ctx.suspend();
+    return update();
+  }
+  asking = true;
+  if (!ctx) setup();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    playing = false;
+    newOutput(); // silence the music
+    await ctx.resume();
+    micSource = ctx.createMediaStreamSource(stream);
+    micSource.connect(analyser);
+    micSource.connect(beatInput);
+    update();
+  } catch (error) {
+    $('status').textContent = 'Mic unavailable. Allow microphone access in your browser and try again.';
+  }
+  asking = false;
+};
+
+// 10. Full screen, keys and auto-hide
+$('full').onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.().catch(() => {});
+};
+let idleTimer;
+function wake() {
+  document.body.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.add('idle'), 3000);
+}
+['mousemove', 'pointerdown', 'focusin'].forEach(e => addEventListener(e, wake));
+addEventListener('keydown', e => {
+  if (e.key === 'Tab') wake();
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const button = $('modes').children[['1', '2', '3'].indexOf(e.key)];
+  if (button) button.click();
+});
+wake();
+draw();
+</script>
+</body>
+</html>
